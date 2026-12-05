@@ -436,3 +436,27 @@ async def test_pinggy_ssh_subusers_autobackup_sweep_and_gitdeploy_validation(
     assert store.list() == []
 
 
+async def test_flexible_id_formats_and_large_admin_resize_and_dynamic_limits(
+    manager, actor, member_actor, backend
+):
+    inst = await manager.deploy(actor, Specs(1, 1, 2), owner_id=member_actor.user_id)
+    short_vmid = inst.id.split("-", 1)[1][:6].upper()
+    display_id = f"{inst.id}-{member_actor.user_id}"
+
+    # Short 6-char VMID ("F011E1") and full embed line ("noir-...-<owner_id>") both resolve!
+    assert (await manager.get(actor, short_vmid)).id == inst.id
+    assert (await manager.get(actor, display_id)).id == inst.id
+
+    # Admin can resize disk above default 20 GB (e.g. 90 GB) directly without editing .env
+    resized = await manager.resize(actor, display_id, Specs(4, 2, 90))
+    assert (resized.ram_gb, resized.cpu, resized.disk_gb) == (4, 2, 90)
+    assert f"resize-disk:{inst.id}:90" in backend.events
+
+    # Dynamic `!limits` updates deploy validation caps live in SQLite
+    updated_lims = await manager.set_limits(actor, 8, 8, 120, 4, 40)
+    assert updated_lims["max_disk_gb"] == 120
+    big_vps = await manager.deploy(actor, Specs(2, 2, 50), owner_id=member_actor.user_id)
+    assert big_vps.disk_gb == 50
+
+
+
