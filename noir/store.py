@@ -514,22 +514,50 @@ class Store:
             ).fetchall()
         return [Instance.from_row(r) for r in rows]
 
-    # ---- Host Maintenance Mode ----
-    def set_maintenance(self, reason: str | None) -> None:
+    # ---- Host Settings & Dynamic Limits ----
+    def set_setting(self, key: str, value: str | None) -> None:
         with self._lock, self._db:
-            if reason is None:
-                self._db.execute("DELETE FROM host_settings WHERE key = 'maintenance'")
+            if value is None:
+                self._db.execute("DELETE FROM host_settings WHERE key = ?", (key,))
             else:
                 self._db.execute(
-                    "INSERT INTO host_settings (key, value) VALUES ('maintenance', ?) "
+                    "INSERT INTO host_settings (key, value) VALUES (?, ?) "
                     "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-                    (reason,),
+                    (key, value),
                 )
 
-    def get_maintenance(self) -> str | None:
+    def get_setting(self, key: str) -> str | None:
         with self._lock:
             row = self._db.execute(
-                "SELECT value FROM host_settings WHERE key = 'maintenance'"
+                "SELECT value FROM host_settings WHERE key = ?", (key,)
             ).fetchone()
         return str(row[0]) if row is not None else None
+
+    def set_maintenance(self, reason: str | None) -> None:
+        self.set_setting("maintenance", reason)
+
+    def get_maintenance(self) -> str | None:
+        return self.get_setting("maintenance")
+
+    def resolve_id(self, raw_id: str, guild_id: int | None = None) -> str | None:
+        """Resolve a normalized ID or 6-hex VMID prefix (`F011E1`) to a single canonical VPS ID."""
+        from .models import VMID_SHORT_RE, normalize_id_input
+
+        norm = normalize_id_input(raw_id)
+        if valid_id(norm):
+            return norm
+        if not VMID_SHORT_RE.fullmatch(norm):
+            return None
+        clauses = ["(id LIKE ? OR id LIKE ?)"]
+        params: list[str] = [f"noir-{norm}%", f"fier-{norm}%"]
+        if guild_id is not None:
+            clauses.append("guild_id = ?")
+            params.append(str(guild_id))
+        with self._lock:
+            rows = self._db.execute(
+                f"SELECT id FROM instances WHERE {' AND '.join(clauses)}", params
+            ).fetchall()
+        if len(rows) == 1:
+            return str(rows[0][0])
+        return None
 

@@ -1475,6 +1475,72 @@ def build_bot(settings: Settings, manager: Manager, backend) -> NoirBot:
         summary.set_footer(text="NOIR Cloud • Fleet Broadcast")
         await ctx.send(embed=summary, reference=ctx.message, mention_author=False)
 
+    @bot.command(name="limits", aliases=["setlimits"], ignore_extra=False)
+    @commands.cooldown(2, 10, commands.BucketType.user)
+    async def limits_command(
+        ctx: commands.Context,
+        max_ram_gb: int | None = None,
+        max_cpu: int | None = None,
+        max_disk_gb: int | None = None,
+        max_per_user: int | None = None,
+        max_total: int | None = None,
+    ):
+        """Admin-only: view or update max per-VPS plan limits (!limits [ram cpu disk])."""
+        actor = await bot.resolve_actor(ctx.author, ctx.guild.id if ctx.guild else None)
+        if not actor.is_admin:
+            raise UserError("Only server administrators can view or update host plan limits.")
+        if max_ram_gb is None:
+            lims = await manager.get_limits()
+            embed = discord.Embed(
+                title="NOIR Host Plan Limits",
+                description=(
+                    "`noir-plan-limits`\n"
+                    "> **Status** Active Validation Caps\n\n"
+                    f"> **Max RAM** `{lims['max_ram_gb']} GB` • "
+                    f"**Max CPU** `{lims['max_cpu']} Cores` • "
+                    f"**Max Disk** `{lims['max_disk_gb']} GB`\n"
+                    f"> **Per-User Cap** `{lims['max_per_user']}` VPS • "
+                    f"**Host Fleet Cap** `{lims['max_total']}` VPS\n\n"
+                    "> Update live without restarting: "
+                    "`!limits <ram_gb> <cpu> <disk_gb> [per_user] [total]`"
+                ),
+                color=ACCENT,
+            )
+            embed.set_footer(text="NOIR Cloud • Host Configuration")
+            await ctx.send(embed=embed, reference=ctx.message, mention_author=False)
+            return
+        if max_cpu is None or max_disk_gb is None:
+            raise UserError(
+                "Usage: `!limits <max_ram_gb> <max_cpu> <max_disk_gb> [per_user] [total]`."
+            )
+        lims = await manager.set_limits(
+            actor, max_ram_gb, max_cpu, max_disk_gb, max_per_user, max_total
+        )
+        await bot.audit_log(
+            "Host Plan Limits Updated",
+            actor_id=actor.user_id,
+            detail=(
+                f"`{lims['max_ram_gb']}G RAM / {lims['max_cpu']} CPU / "
+                f"{lims['max_disk_gb']}G Disk`"
+            ),
+            color=SUCCESS,
+        )
+        embed = discord.Embed(
+            title="Host Plan Limits Updated",
+            description=(
+                "`noir-plan-limits`\n"
+                "> **Status** Saved & Active Immediately\n\n"
+                f"> **Max RAM** `{lims['max_ram_gb']} GB` • "
+                f"**Max CPU** `{lims['max_cpu']} Cores` • "
+                f"**Max Disk** `{lims['max_disk_gb']} GB`\n"
+                f"> **Per-User Cap** `{lims['max_per_user']}` VPS • "
+                f"**Host Fleet Cap** `{lims['max_total']}` VPS"
+            ),
+            color=SUCCESS,
+        )
+        embed.set_footer(text="NOIR Cloud • Host Configuration")
+        await ctx.send(embed=embed, reference=ctx.message, mention_author=False)
+
     @bot.command(name="ping")
     async def ping(ctx: commands.Context):
         await bot.resolve_actor(ctx.author, ctx.guild.id if ctx.guild else None)

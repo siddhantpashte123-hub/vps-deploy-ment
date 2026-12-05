@@ -1396,6 +1396,8 @@ class ManageView(discord.ui.View):
         self.message: discord.Message | None = None
         if in_dm:
             self.remove_item(self.send_dm)
+        if not actor.is_admin:
+            self.remove_item(self.resize_btn)
         if len(instances) > 1:
             options = [
                 discord.SelectOption(
@@ -1784,6 +1786,19 @@ class ManageView(discord.ui.View):
             await interaction.response.send_message("No VPS selected.", ephemeral=True)
             return
         await interaction.response.send_modal(TunnelPortModal(self.bot, self.actor, inst))
+
+    @discord.ui.button(label="Resize", style=discord.ButtonStyle.primary, row=4)
+    async def resize_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+        if not self.actor.is_admin:
+            await interaction.response.send_message(
+                "Only server administrators can resize VPS specs.", ephemeral=True
+            )
+            return
+        inst = self.current()
+        if inst is None:
+            await interaction.response.send_message("No VPS selected.", ephemeral=True)
+            return
+        await interaction.response.send_modal(ResizeModal(self, inst))
 
     @discord.ui.button(label="Open in DM", style=discord.ButtonStyle.secondary, row=4)
     async def send_dm(self, interaction: discord.Interaction, button: discord.ui.Button):
@@ -2337,6 +2352,85 @@ class RenameModal(discord.ui.Modal, title="Rename VPS"):
             )
             label = f"Renamed to `{updated.name}`." if updated.name else "Nickname cleared."
             await interaction.followup.send(label, ephemeral=True)
+        except Exception as exc:
+            await interaction.followup.send(error_text(exc), ephemeral=True)
+
+
+class ResizeModal(discord.ui.Modal, title="Live Resize VPS Plan (Admin)"):
+    ram_input = discord.ui.TextInput(
+        label="RAM in GB",
+        placeholder="e.g. 4, 8, 16",
+        required=True,
+        max_length=4,
+    )
+    cpu_input = discord.ui.TextInput(
+        label="CPU Cores",
+        placeholder="e.g. 2, 4, 8",
+        required=True,
+        max_length=4,
+    )
+    disk_input = discord.ui.TextInput(
+        label="Disk in GB (cannot shrink below current)",
+        placeholder="e.g. 20, 50, 90",
+        required=True,
+        max_length=4,
+    )
+
+    def __init__(self, parent_view: ManageView, instance: Instance):
+        super().__init__()
+        self.parent_view = parent_view
+        self.instance = instance
+        self.ram_input.default = str(instance.ram_gb)
+        self.cpu_input.default = str(instance.cpu)
+        self.disk_input.default = str(instance.disk_gb)
+
+    async def on_submit(self, interaction: discord.Interaction) -> None:
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        raw_vals = (
+            str(self.ram_input.value or "").strip(),
+            str(self.cpu_input.value or "").strip(),
+            str(self.disk_input.value or "").strip(),
+        )
+        if not all(v.isdigit() for v in raw_vals):
+            await interaction.followup.send(
+                "Enter whole numbers for RAM, CPU, and Disk (e.g. `4`, `2`, `90`).",
+                ephemeral=True,
+            )
+            return
+        specs = Specs(int(raw_vals[0]), int(raw_vals[1]), int(raw_vals[2]))
+        try:
+            updated = await self.parent_view.manager.resize(
+                self.parent_view.actor, self.instance.id, specs
+            )
+            self.parent_view._replace_instance(updated)
+            self.parent_view._sync_button_states()
+            live = await self.parent_view.manager.stats(self.parent_view.actor, updated.id)
+            await self.parent_view._edit_panel(
+                interaction,
+                instance_embed(updated, live, index=self.parent_view.current_index()),
+                self.parent_view,
+            )
+            await interaction.followup.send(
+                embed=action_card_embed(
+                    "VPS Plan Updated",
+                    updated,
+                    status_line=f"{updated.status.capitalize()} · Plan Applied",
+                    detail_line=(
+                        f"**Live resize complete** — `{specs.label()}` applied "
+                        "with `/home/noir` preserved"
+                    ),
+                    color=ACCENT,
+                ),
+                ephemeral=True,
+            )
+            if hasattr(self.parent_view.bot, "audit_log"):
+                await self.parent_view.bot.audit_log(
+                    "VPS Resized",
+                    actor_id=self.parent_view.actor.user_id,
+                    instance=updated,
+                    detail=f"Updated plan to {specs.label()}",
+                    color=ACCENT,
+                )
         except Exception as exc:
             await interaction.followup.send(error_text(exc), ephemeral=True)
 

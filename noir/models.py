@@ -10,6 +10,8 @@ from .os_catalog import DEFAULT_OS
 # New VPS IDs use the noir- prefix. Legacy fier- IDs from pre-NOIR installs
 # remain valid so existing VPSes keep working after the rename.
 ID_PATTERN = re.compile(r"(?:noir|fier)-[a-f0-9]{12}\Z")
+ID_FULL_DISPLAY_RE = re.compile(r"((?:noir|fier)-[a-f0-9]{12})-[0-9]{5,25}\Z", re.IGNORECASE)
+VMID_SHORT_RE = re.compile(r"[a-f0-9]{6}\Z", re.IGNORECASE)
 DURATION_RE = re.compile(r"([1-9][0-9]{0,3})([smhdw])\Z", re.IGNORECASE)
 CODE_PATTERN = re.compile(r"NOIR-[A-Z0-9]{4}-[A-Z0-9]{4}\Z", re.IGNORECASE)
 NAME_CLEAN_RE = re.compile(r"[^\w .+\-]", re.UNICODE)
@@ -26,6 +28,20 @@ STATUSES = {
 
 def valid_id(value: str) -> bool:
     return isinstance(value, str) and bool(ID_PATTERN.fullmatch(value))
+
+
+def normalize_id_input(value: str) -> str:
+    """Normalize user-copied IDs such as `noir-f011e1836003-1556361490456649798` or uppercase."""
+    if not isinstance(value, str):
+        return ""
+    cleaned = value.strip().strip("`")
+    lower = cleaned.lower()
+    if ID_PATTERN.fullmatch(lower):
+        return lower
+    display_match = ID_FULL_DISPLAY_RE.fullmatch(lower)
+    if display_match:
+        return display_match.group(1)
+    return lower
 
 
 def clean_vps_name(raw: str | None) -> str | None:

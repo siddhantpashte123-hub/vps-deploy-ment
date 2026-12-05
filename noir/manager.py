@@ -93,14 +93,81 @@ class Manager:
         if reason is not None:
             raise UserError(f"Host maintenance in progress: {reason}")
 
+    def _effective_limits(self) -> tuple[int, int, int, int, int]:
+        """Return (max_ram_gb, max_cpu, max_disk_gb, max_per_user, max_total)."""
+        def _opt_int(key: str, default: int) -> int:
+            raw = self.store.get_setting(key)
+            if raw and raw.isdigit():
+                return int(raw)
+            return default
+
+        return (
+            _opt_int("max_ram_gb", self.settings.max_ram_gb),
+            _opt_int("max_cpu", self.settings.max_cpu),
+            _opt_int("max_disk_gb", self.settings.max_disk_gb),
+            _opt_int("max_per_user", self.settings.max_per_user),
+            _opt_int("max_total", self.settings.max_total),
+        )
+
+    async def get_limits(self) -> dict[str, int]:
+        ram, cpu, disk, per_user, total = await asyncio.to_thread(self._effective_limits)
+        return {
+            "max_ram_gb": ram,
+            "max_cpu": cpu,
+            "max_disk_gb": disk,
+            "max_per_user": per_user,
+            "max_total": total,
+        }
+
+    async def set_limits(
+        self,
+        actor: Actor,
+        max_ram_gb: int,
+        max_cpu: int,
+        max_disk_gb: int,
+        max_per_user: int | None = None,
+        max_total: int | None = None,
+    ) -> dict[str, int]:
+        if not actor.is_admin:
+            raise AccessDenied("Only server administrators can update host plan limits.")
+        if not 1 <= max_ram_gb <= 128:
+            raise UserError("Max RAM must be between 1 and 128 GB.")
+        if not 1 <= max_cpu <= 128:
+            raise UserError("Max CPU must be between 1 and 128 cores.")
+        if not 1 <= max_disk_gb <= 256:
+            raise UserError("Max disk must be between 1 and 256 GB.")
+        if max_per_user is not None and not 1 <= max_per_user <= 100:
+            raise UserError("Max VPS per user must be between 1 and 100.")
+        if max_total is not None and not 1 <= max_total <= 500:
+            raise UserError("Max total VPS count must be between 1 and 500.")
+
+        def _save() -> None:
+            self.store.set_setting("max_ram_gb", str(max_ram_gb))
+            self.store.set_setting("max_cpu", str(max_cpu))
+            self.store.set_setting("max_disk_gb", str(max_disk_gb))
+            if max_per_user is not None:
+                self.store.set_setting("max_per_user", str(max_per_user))
+            if max_total is not None:
+                self.store.set_setting("max_total", str(max_total))
+
+        await asyncio.to_thread(_save)
+        return await self.get_limits()
+
+    async def resolve_vps_id(self, actor: Actor, raw_id: str) -> str:
+        resolved = await asyncio.to_thread(self.store.resolve_id, raw_id, actor.guild_id)
+        if resolved is None or not valid_id(resolved):
+            raise UserError(
+                "Use a valid VPS ID or 6-char VMID (for example `noir-a1b2c3d4e5f6` or `A1B2C3`)."
+            )
+        return resolved
+
     async def get(
         self, actor: Actor, instance_id: str, *, owner_only: bool = False
     ) -> Instance:
-        if not valid_id(instance_id):
-            raise UserError("Use a valid VPS ID, for example `noir-a1b2c3d4e5f6`.")
+        canonical = await self.resolve_vps_id(actor, instance_id)
         return self.authorize(
             actor,
-            await asyncio.to_thread(self.store.get, instance_id),
+            await asyncio.to_thread(self.store.get, canonical),
             owner_only=owner_only,
         )
 
@@ -165,15 +232,18 @@ class Manager:
         os_choice(os_key)
         owner_id = actor.user_id if owner_id is None else owner_id
         await self._emit(on_progress, "validate", 5)
-        specs.validate(self.settings.max_ram_gb, self.settings.max_cpu, self.settings.max_disk_gb)
+        max_ram, max_cpu, max_disk, max_per_user, max_total = await asyncio.to_thread(
+            self._effective_limits
+        )
+        specs.validate(max_ram, max_cpu, max_disk)
         async with self._capacity_lock:
             mine = await asyncio.to_thread(self.store.list, actor.guild_id, owner_id)
-            if len(mine) >= self.settings.max_per_user:
+            if len(mine) >= max_per_user:
                 raise UserError(
-                    f"<@{owner_id}> already has the maximum of {self.settings.max_per_user} VPSes."
+                    f"<@{owner_id}> already has the maximum of {max_per_user} VPSes."
                 )
             count, ram, cpu = await asyncio.to_thread(self.store.totals)
-            if count >= self.settings.max_total:
+            if count >= max_total:
                 raise UserError("This host has reached its VPS limit.")
             if ram + specs.ram_gb > self.settings.host_ram_mb // 1024:
                 raise UserError(
@@ -254,8 +324,10 @@ class Manager:
     ) -> Instance:
         await asyncio.to_thread(self._check_maintenance, actor)
         owner_only = action in {"delete", "reinstall"}
-        async with self._locks[instance_id]:
-            instance = await self.get(actor, instance_id, owner_only=owner_only)
+        canonical = await self.resolve_vps_id(actor, instance_id)
+        async with self._locks[canonical]:
+            instance = await self.get(actor, canonical, owner_only=owner_only)
+            instance_id = instance.id
             if action == "delete":
                 prev_status = instance.status
                 await asyncio.to_thread(self.store.update, instance_id, status="deleting")
@@ -347,13 +419,14 @@ class Manager:
     async def suspend(self, actor: Actor, instance_id: str, reason: str | None = None) -> Instance:
         if not actor.is_admin:
             raise AccessDenied("Only server administrators can suspend a VPS.")
-        async with self._locks[instance_id]:
-            await self.get(actor, instance_id)
-            await asyncio.to_thread(self.backend.stop, instance_id)
+        canonical = await self.resolve_vps_id(actor, instance_id)
+        async with self._locks[canonical]:
+            await self.get(actor, canonical)
+            await asyncio.to_thread(self.backend.stop, canonical)
             clean_reason = (reason or "").strip()[:160] or None
             return await asyncio.to_thread(
                 self.store.update,
-                instance_id,
+                canonical,
                 status="suspended",
                 suspended_reason=clean_reason,
             )
@@ -361,8 +434,9 @@ class Manager:
     async def unsuspend(self, actor: Actor, instance_id: str) -> Instance:
         if not actor.is_admin:
             raise AccessDenied("Only server administrators can unsuspend a VPS.")
-        async with self._locks[instance_id]:
-            instance = await self.get(actor, instance_id)
+        canonical = await self.resolve_vps_id(actor, instance_id)
+        async with self._locks[canonical]:
+            instance = await self.get(actor, canonical)
             await asyncio.to_thread(self.backend.start, instance.id)
             status = await asyncio.to_thread(self.backend.status, instance.id)
             return await asyncio.to_thread(
@@ -375,9 +449,16 @@ class Manager:
     async def resize(self, actor: Actor, instance_id: str, specs: Specs) -> Instance:
         if not actor.is_admin:
             raise AccessDenied("Only server administrators can resize a VPS.")
-        specs.validate(self.settings.max_ram_gb, self.settings.max_cpu, self.settings.max_disk_gb)
-        async with self._capacity_lock, self._locks[instance_id]:
-            instance = await self.get(actor, instance_id)
+        max_ram, max_cpu, max_disk, _, _ = await asyncio.to_thread(self._effective_limits)
+        # Admins can resize up to helper/physical cap (up to 256 GB disk, or configured max)
+        admin_max_ram = max(max_ram, self.settings.host_ram_mb // 1024, 64)
+        admin_max_cpu = max(max_cpu, self.settings.host_cpu, 32)
+        admin_max_disk = max(max_disk, 256)
+        specs.validate(min(128, admin_max_ram), min(128, admin_max_cpu), admin_max_disk)
+        canonical = await self.resolve_vps_id(actor, instance_id)
+        async with self._capacity_lock, self._locks[canonical]:
+            instance = await self.get(actor, canonical)
+            instance_id = instance.id
             if specs.disk_gb < instance.disk_gb:
                 raise UserError(
                     f"Disk cannot shrink below {instance.disk_gb}GB without reinstalling."
@@ -426,8 +507,10 @@ class Manager:
     async def renew(self, actor: Actor, instance_id: str, duration_seconds: int | None) -> Instance:
         if not actor.is_admin:
             raise AccessDenied("Only server administrators can change VPS expiry.")
-        async with self._locks[instance_id]:
-            instance = await self.get(actor, instance_id)
+        canonical = await self.resolve_vps_id(actor, instance_id)
+        async with self._locks[canonical]:
+            instance = await self.get(actor, canonical)
+            instance_id = instance.id
             new_expiry = (
                 None
                 if duration_seconds is None
@@ -451,32 +534,36 @@ class Manager:
     async def transfer(self, actor: Actor, instance_id: str, new_owner_id: int) -> Instance:
         if not actor.is_admin:
             raise AccessDenied("Only server administrators can transfer a VPS.")
-        async with self._capacity_lock, self._locks[instance_id]:
-            instance = await self.get(actor, instance_id)
+        canonical = await self.resolve_vps_id(actor, instance_id)
+        _, _, _, max_per_user, _ = await asyncio.to_thread(self._effective_limits)
+        async with self._capacity_lock, self._locks[canonical]:
+            instance = await self.get(actor, canonical)
             if instance.owner_id == new_owner_id:
                 return instance
             existing = await asyncio.to_thread(self.store.list, actor.guild_id, new_owner_id)
-            if len(existing) >= self.settings.max_per_user:
+            if len(existing) >= max_per_user:
                 raise UserError(
                     f"<@{new_owner_id}> already has the maximum of "
-                    f"{self.settings.max_per_user} VPSes."
+                    f"{max_per_user} VPSes."
                 )
-            return await asyncio.to_thread(self.store.update, instance_id, owner_id=new_owner_id)
+            return await asyncio.to_thread(self.store.update, instance.id, owner_id=new_owner_id)
 
     async def backup(self, actor: Actor, instance_id: str) -> Instance:
-        async with self._locks[instance_id]:
-            instance = await self.get(actor, instance_id)
+        canonical = await self.resolve_vps_id(actor, instance_id)
+        async with self._locks[canonical]:
+            instance = await self.get(actor, canonical)
             if instance.is_suspended and not actor.is_admin:
                 raise UserError("This VPS is suspended — contact an admin to unsuspend it.")
             fn = getattr(self.backend, "backup_home", None)
             if fn is None:
                 raise BackendError("Backup is not supported by this backend.")
-            await asyncio.to_thread(fn, instance_id)
-            return await asyncio.to_thread(self.store.update, instance_id, backup_at=utc_now())
+            await asyncio.to_thread(fn, instance.id)
+            return await asyncio.to_thread(self.store.update, instance.id, backup_at=utc_now())
 
     async def restore(self, actor: Actor, instance_id: str) -> Instance:
-        async with self._locks[instance_id]:
-            instance = await self.get(actor, instance_id)
+        canonical = await self.resolve_vps_id(actor, instance_id)
+        async with self._locks[canonical]:
+            instance = await self.get(actor, canonical)
             if instance.is_suspended and not actor.is_admin:
                 raise UserError("This VPS is suspended — contact an admin to unsuspend it.")
             if not instance.backup_at:
@@ -486,20 +573,21 @@ class Manager:
                 raise BackendError("Restore is not supported by this backend.")
             was_running = instance.status == "running"
             if was_running:
-                await asyncio.to_thread(self.backend.stop, instance_id)
-            await asyncio.to_thread(fn, instance_id)
+                await asyncio.to_thread(self.backend.stop, instance.id)
+            await asyncio.to_thread(fn, instance.id)
             if was_running:
-                await asyncio.to_thread(self.backend.start, instance_id)
+                await asyncio.to_thread(self.backend.start, instance.id)
             status = (
                 "suspended"
                 if instance.is_suspended
-                else await asyncio.to_thread(self.backend.status, instance_id)
+                else await asyncio.to_thread(self.backend.status, instance.id)
             )
-            return await asyncio.to_thread(self.store.update, instance_id, status=status)
+            return await asyncio.to_thread(self.store.update, instance.id, status=status)
 
     async def delete_backup(self, actor: Actor, instance_id: str) -> Instance:
-        async with self._locks[instance_id]:
-            instance = await self.get(actor, instance_id, owner_only=True)
+        canonical = await self.resolve_vps_id(actor, instance_id)
+        async with self._locks[canonical]:
+            instance = await self.get(actor, canonical, owner_only=True)
             if not instance.backup_at:
                 raise UserError("No saved backup snapshot exists for this VPS.")
             fn = getattr(self.backend, "delete_backup", None)
@@ -570,17 +658,19 @@ class Manager:
 
     async def rename(self, actor: Actor, instance_id: str, raw_name: str | None) -> Instance:
         cleaned = clean_vps_name(raw_name)
-        async with self._locks[instance_id]:
-            await self.get(actor, instance_id)
-            return await asyncio.to_thread(self.store.update, instance_id, name=cleaned)
+        canonical = await self.resolve_vps_id(actor, instance_id)
+        async with self._locks[canonical]:
+            instance = await self.get(actor, canonical)
+            return await asyncio.to_thread(self.store.update, instance.id, name=cleaned)
 
     async def list_ports(self, actor: Actor, instance_id: str) -> list[PortMapping]:
-        await self.get(actor, instance_id)
-        return await asyncio.to_thread(self.store.list_ports, instance_id)
+        instance = await self.get(actor, instance_id)
+        return await asyncio.to_thread(self.store.list_ports, instance.id)
 
     async def add_port(self, actor: Actor, instance_id: str, container_port: int) -> PortMapping:
-        async with self._locks[instance_id]:
-            instance = await self.get(actor, instance_id)
+        canonical = await self.resolve_vps_id(actor, instance_id)
+        async with self._locks[canonical]:
+            instance = await self.get(actor, canonical)
             if instance.is_suspended and not actor.is_admin:
                 raise UserError("This VPS is suspended — contact an admin to unsuspend it.")
             mapping = await asyncio.to_thread(
@@ -609,8 +699,9 @@ class Manager:
             return mapping
 
     async def remove_port(self, actor: Actor, instance_id: str, port_number: int) -> Instance:
-        async with self._locks[instance_id]:
-            instance = await self.get(actor, instance_id)
+        canonical = await self.resolve_vps_id(actor, instance_id)
+        async with self._locks[canonical]:
+            instance = await self.get(actor, canonical)
             if instance.is_suspended and not actor.is_admin:
                 raise UserError("This VPS is suspended — contact an admin to unsuspend it.")
             removed = await asyncio.to_thread(self.store.remove_port, instance.id, port_number)
@@ -645,7 +736,8 @@ class Manager:
     ) -> RedeemCode:
         if not actor.is_admin:
             raise AccessDenied("Only server administrators can generate redeem codes.")
-        specs.validate(self.settings.max_ram_gb, self.settings.max_cpu, self.settings.max_disk_gb)
+        max_ram, max_cpu, max_disk, _, _ = await asyncio.to_thread(self._effective_limits)
+        specs.validate(max_ram, max_cpu, max_disk)
         return await asyncio.to_thread(
             self.store.create_code,
             actor.guild_id,
@@ -670,9 +762,10 @@ class Manager:
 
     async def validate_redeem(self, actor: Actor, raw_code: str) -> RedeemCode:
         await asyncio.to_thread(self._check_maintenance, actor)
+        _, _, _, max_per_user, _ = await asyncio.to_thread(self._effective_limits)
         mine = await asyncio.to_thread(self.store.list, actor.guild_id, actor.user_id)
-        if len(mine) >= self.settings.max_per_user:
-            raise UserError(f"You already have the maximum of {self.settings.max_per_user} VPSes.")
+        if len(mine) >= max_per_user:
+            raise UserError(f"You already have the maximum of {max_per_user} VPSes.")
         return await asyncio.to_thread(
             self.store.check_code_redeemable, actor.guild_id, raw_code, actor.user_id
         )
@@ -713,8 +806,9 @@ class Manager:
         cleaned = shell_cmd.strip()
         if not cleaned or len(cleaned) > 500:
             raise UserError("Command must be between 1 and 500 characters.")
-        async with self._locks[instance_id]:
-            instance = await self.get(actor, instance_id)
+        canonical = await self.resolve_vps_id(actor, instance_id)
+        async with self._locks[canonical]:
+            instance = await self.get(actor, canonical)
             if instance.is_suspended:
                 raise UserError("This VPS is suspended — contact an admin to unsuspend it.")
             fn = getattr(self.backend, "exec_command", None)
@@ -724,8 +818,9 @@ class Manager:
             return instance, code, output
 
     async def inspect_processes(self, actor: Actor, instance_id: str) -> tuple[Instance, str]:
-        async with self._locks[instance_id]:
-            instance = await self.get(actor, instance_id)
+        canonical = await self.resolve_vps_id(actor, instance_id)
+        async with self._locks[canonical]:
+            instance = await self.get(actor, canonical)
             if instance.is_suspended:
                 raise UserError("This VPS is suspended — contact an admin to unsuspend it.")
             fn = getattr(self.backend, "inspect_processes", None)
@@ -738,8 +833,9 @@ class Manager:
         self, actor: Actor, instance_id: str, template_id: str
     ) -> tuple[Instance, str]:
         tmpl = get_template(template_id)
-        async with self._locks[instance_id]:
-            instance = await self.get(actor, instance_id)
+        canonical = await self.resolve_vps_id(actor, instance_id)
+        async with self._locks[canonical]:
+            instance = await self.get(actor, canonical)
             if instance.is_suspended:
                 raise UserError("This VPS is suspended — contact an admin to unsuspend it.")
             fn = getattr(self.backend, "exec_command", None)
@@ -779,12 +875,12 @@ class Manager:
             raise UserError("This VPS is suspended — contact an admin to unsuspend it.")
         if instance.net_locked and not actor.is_admin:
             raise UserError("Outbound network is locked on this VPS by an administrator.")
-        url = await asyncio.to_thread(self.backend.sshx, instance_id)
+        url = await asyncio.to_thread(self.backend.sshx, instance.id)
         return instance, url
 
     async def close_sshx(self, actor: Actor, instance_id: str) -> None:
-        await self.get(actor, instance_id)
-        await asyncio.to_thread(self.backend.close_sshx, instance_id)
+        instance = await self.get(actor, instance_id)
+        await asyncio.to_thread(self.backend.close_sshx, instance.id)
 
     async def pinggy_ssh(
         self, actor: Actor, instance_id: str
@@ -798,14 +894,14 @@ class Manager:
         fn = getattr(self.backend, "pinggy_ssh", None)
         if fn is None:
             raise BackendError("Pinggy SSH is not supported by this backend.")
-        session = await asyncio.to_thread(fn, instance_id)
+        session = await asyncio.to_thread(fn, instance.id)
         return instance, session
 
     async def close_pinggy_ssh(self, actor: Actor, instance_id: str) -> None:
-        await self.get(actor, instance_id)
+        instance = await self.get(actor, instance_id)
         fn = getattr(self.backend, "close_pinggy_ssh", None)
         if fn is not None:
-            await asyncio.to_thread(fn, instance_id)
+            await asyncio.to_thread(fn, instance.id)
 
     async def pinggy_http(
         self, actor: Actor, instance_id: str, port: int
@@ -821,20 +917,21 @@ class Manager:
         fn = getattr(self.backend, "pinggy_http", None)
         if fn is None:
             raise BackendError("HTTPS tunneling is not supported by this backend.")
-        url = await asyncio.to_thread(fn, instance_id, port)
+        url = await asyncio.to_thread(fn, instance.id, port)
         return instance, url
 
     async def close_pinggy_http(self, actor: Actor, instance_id: str, port: int) -> None:
-        await self.get(actor, instance_id)
+        instance = await self.get(actor, instance_id)
         fn = getattr(self.backend, "close_pinggy_http", None)
         if fn is not None:
-            await asyncio.to_thread(fn, instance_id, port)
+            await asyncio.to_thread(fn, instance.id, port)
 
     async def share_vps(
         self, actor: Actor, instance_id: str, subuser_id: int
     ) -> tuple[Instance, list[int]]:
-        async with self._locks[instance_id]:
-            instance = await self.get(actor, instance_id, owner_only=True)
+        canonical = await self.resolve_vps_id(actor, instance_id)
+        async with self._locks[canonical]:
+            instance = await self.get(actor, canonical, owner_only=True)
             if subuser_id == instance.owner_id:
                 raise UserError("That member is already the primary owner of this VPS.")
             await asyncio.to_thread(self.store.add_subuser, instance.id, subuser_id)
@@ -844,8 +941,9 @@ class Manager:
     async def unshare_vps(
         self, actor: Actor, instance_id: str, subuser_id: int
     ) -> tuple[Instance, list[int]]:
-        async with self._locks[instance_id]:
-            instance = await self.get(actor, instance_id, owner_only=True)
+        canonical = await self.resolve_vps_id(actor, instance_id)
+        async with self._locks[canonical]:
+            instance = await self.get(actor, canonical, owner_only=True)
             removed = await asyncio.to_thread(
                 self.store.remove_subuser, instance.id, subuser_id
             )
@@ -855,14 +953,15 @@ class Manager:
             return instance, subs
 
     async def list_subusers(self, actor: Actor, instance_id: str) -> list[int]:
-        await self.get(actor, instance_id)
-        return await asyncio.to_thread(self.store.list_subusers, instance_id)
+        instance = await self.get(actor, instance_id)
+        return await asyncio.to_thread(self.store.list_subusers, instance.id)
 
     async def set_autobackup(
         self, actor: Actor, instance_id: str, enabled: bool
     ) -> Instance:
-        async with self._locks[instance_id]:
-            instance = await self.get(actor, instance_id, owner_only=True)
+        canonical = await self.resolve_vps_id(actor, instance_id)
+        async with self._locks[canonical]:
+            instance = await self.get(actor, canonical, owner_only=True)
             return await asyncio.to_thread(
                 self.store.update, instance.id, autobackup=1 if enabled else 0
             )
@@ -932,8 +1031,9 @@ class Manager:
             f"if [ -f package.json ]; then npm install --omit=dev --no-audit --no-fund; fi; "
             f"echo 'Deployed into {target_dir}'"
         )
-        async with self._locks[instance_id]:
-            instance = await self.get(actor, instance_id)
+        canonical = await self.resolve_vps_id(actor, instance_id)
+        async with self._locks[canonical]:
+            instance = await self.get(actor, canonical)
             if instance.is_suspended:
                 raise UserError("This VPS is suspended — contact an admin to unsuspend it.")
             if instance.net_locked:
@@ -951,8 +1051,9 @@ class Manager:
     ) -> Instance:
         if not actor.is_admin:
             raise AccessDenied("Only server administrators can toggle network lock.")
-        async with self._locks[instance_id]:
-            instance = await self.get(actor, instance_id)
+        canonical = await self.resolve_vps_id(actor, instance_id)
+        async with self._locks[canonical]:
+            instance = await self.get(actor, canonical)
             fn = getattr(self.backend, "set_network_lock", None)
             if fn is not None:
                 await asyncio.to_thread(fn, instance.id, locked)
@@ -973,12 +1074,13 @@ class Manager:
         return await asyncio.to_thread(self.store.get_maintenance)
 
     async def refresh(self, actor: Actor, instance_id: str) -> Instance:
-        async with self._locks[instance_id]:
-            instance = await self.get(actor, instance_id)
+        canonical = await self.resolve_vps_id(actor, instance_id)
+        async with self._locks[canonical]:
+            instance = await self.get(actor, canonical)
             if instance.status in {"provisioning", "reinstalling", "deleting", "suspended"}:
                 return instance
-            status = await asyncio.to_thread(self.backend.status, instance_id)
-            return await asyncio.to_thread(self.store.update, instance_id, status=status)
+            status = await asyncio.to_thread(self.backend.status, instance.id)
+            return await asyncio.to_thread(self.store.update, instance.id, status=status)
 
     async def stats(self, actor: Actor, instance_id: str) -> LiveStats:
         instance = await self.get(actor, instance_id)
@@ -988,9 +1090,9 @@ class Manager:
         if fn is None:
             return LiveStats(online=True)
         try:
-            return await asyncio.to_thread(fn, instance_id)
+            return await asyncio.to_thread(fn, instance.id)
         except Exception:
-            log.debug("Stats collection failed for %s", instance_id, exc_info=True)
+            log.debug("Stats collection failed for %s", instance.id, exc_info=True)
             return LiveStats(online=instance.status == "running")
 
     async def host_status(self, actor: Actor) -> HostStatus:
